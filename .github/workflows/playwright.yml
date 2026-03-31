@@ -1,0 +1,214 @@
+name: Playwright E2E Tests
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  schedule:
+    # Nightly regression run at 02:00 UTC
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        default: "staging"
+        type: choice
+        options: [staging, production]
+      browser:
+        description: "Browser to run tests on"
+        required: false
+        default: "chromium"
+        type: choice
+        options: [chromium, firefox, webkit, all]
+      test_suite:
+        description: "Test suite to run"
+        required: false
+        default: "smoke"
+        type: choice
+        options: [smoke, regression, map, currency, all]
+
+env:
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "20"
+
+jobs:
+  # ─── Lint & Static Analysis ─────────────────────────────────────────────────
+  lint:
+    name: Lint & Type Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install lint dependencies
+        run: pip install flake8 mypy black isort
+
+      - name: Black formatting check
+        run: black --check .
+
+      - name: isort import order check
+        run: isort --check-only .
+
+      - name: Flake8 lint
+        run: flake8 . --max-line-length=120 --exclude=.venv,reports
+
+  # ─── Smoke Tests (fast, on every push) ─────────────────────────────────────
+  smoke:
+    name: Smoke Tests (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium]   # Only chromium on smoke for speed
+    env:
+      BROWSER: ${{ matrix.browser }}
+      ENV: ${{ github.event.inputs.environment || 'staging' }}
+      BASE_URL: ${{ secrets.STAGING_BASE_URL || 'https://amberstudent.com' }}
+      HEADLESS: "true"
+      MAX_RETRIES: "2"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          playwright install ${{ matrix.browser }} --with-deps
+
+      - name: Run smoke tests
+        run: |
+          pytest tests/e2e/ -m smoke \
+            --browser=${{ matrix.browser }} \
+            --html=reports/smoke-${{ matrix.browser }}.html \
+            --self-contained-html \
+            --json-report --json-report-file=reports/smoke-${{ matrix.browser }}.json \
+            -v --tb=short
+        continue-on-error: false
+
+      - name: Upload smoke report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-report-${{ matrix.browser }}
+          path: |
+            reports/
+          retention-days: 7
+
+  # ─── Full Regression (PR + nightly) ────────────────────────────────────────
+  regression:
+    name: Regression (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    needs: smoke
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    env:
+      BROWSER: ${{ matrix.browser }}
+      ENV: ${{ github.event.inputs.environment || 'staging' }}
+      BASE_URL: ${{ secrets.STAGING_BASE_URL || 'https://amberstudent.com' }}
+      HEADLESS: "true"
+      MAX_RETRIES: "3"
+      VIDEO: "retain-on-failure"
+      TRACE: "retain-on-failure"
+      SCREENSHOT: "only-on-failure"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          playwright install ${{ matrix.browser }} --with-deps
+
+      - name: Run regression tests (parallel)
+        run: |
+          pytest tests/e2e/ -m "regression or smoke" \
+            --browser=${{ matrix.browser }} \
+            -n 4 \
+            --reruns=2 \
+            --reruns-delay=3 \
+            --html=reports/regression-${{ matrix.browser }}.html \
+            --self-contained-html \
+            --json-report --json-report-file=reports/regression-${{ matrix.browser }}.json \
+            -v --tb=short
+
+      - name: Upload regression report + artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regression-report-${{ matrix.browser }}
+          path: |
+            reports/
+          retention-days: 14
+
+  # ─── Allure Report (published to GitHub Pages) ─────────────────────────────
+  report:
+    name: Publish Allure Report
+    runs-on: ubuntu-latest
+    needs: [smoke, regression]
+    if: always() && github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-reports/
+
+      - name: Setup Java (Allure requirement)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Allure CLI
+        run: npm install -g allure-commandline
+
+      - name: Generate Allure report
+        run: |
+          allure generate all-reports/ --clean -o allure-report/
+
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v3
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./allure-report
+          destination_dir: test-reports
+
+  # ─── Notify on failure ──────────────────────────────────────────────────────
+  notify:
+    name: Notify on Failure
+    runs-on: ubuntu-latest
+    needs: [smoke, regression]
+    if: failure() && github.ref == 'refs/heads/main'
+    steps:
+      - name: Post Slack notification
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "❌ *Playwright E2E Tests Failed*\n*Branch:* ${{ github.ref_name }}\n*Commit:* ${{ github.sha }}\n*Run:* ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        continue-on-error: true
